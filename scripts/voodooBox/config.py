@@ -46,6 +46,7 @@ DEFAULT_COLORS = {
     "selectedBoth": [74, 158, 128],
     "dimText": [130, 130, 130],
     "warningText": [235, 160, 60],
+    "nameColumn": [58, 58, 58],
 }
 
 DEFAULT_SETTINGS = {

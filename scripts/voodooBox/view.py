@@ -27,6 +27,7 @@ class VoodooView(QtWidgets.QTreeView):
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.header().setStretchLastSection(True)
         self.header().setMinimumSectionSize(40)
+        self._valueFitted = False
         self.setColumnWidth(NAME_COL, 170)
 
         # The delegate paints selection itself; keep the branch area neutral too.
@@ -70,6 +71,26 @@ class VoodooView(QtWidgets.QTreeView):
         for r in range(first, last + 1):
             if r < len(item.children) and item.children[r].isMore:
                 self.setFirstColumnSpanned(r, parent, True)
+        if not self._valueFitted:
+            QtCore.QTimer.singleShot(0, self._fitValueColumn)
+
+    def showEvent(self, event):
+        super(VoodooView, self).showEvent(event)
+        if not self._valueFitted:
+            QtCore.QTimer.singleShot(0, self._fitValueColumn)
+
+    def _fitValueColumn(self):
+        """Once: start the stretching value column at its content width; the name column takes the rest."""
+        if self._valueFitted or not self.isVisible() or not self.model().rowCount():
+            return
+        self._valueFitted = True
+        rest = self.viewport().width() - self.sizeHintForColumn(VALUE_COL)
+        self.setColumnWidth(NAME_COL, max(self.columnWidth(NAME_COL), rest))
+
+    def drawBranches(self, painter, rect, index):
+        # Indentation belongs to the name column, so give it the same background.
+        painter.fillRect(rect, self.model().qcolor("nameColumn"))
+        super(VoodooView, self).drawBranches(painter, rect, index)
 
     def mouseDoubleClickEvent(self, event):
         idx = self.indexAt(eventPos(event))

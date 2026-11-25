@@ -5,6 +5,7 @@ from .model import VALUE_COL, MayaSelectedRole, StateRole
 from .qt import QtCore, QtGui, QtWidgets, Qt
 
 QStyle = QtWidgets.QStyle
+VALUE_INDENT = 6  # px the value text sits right of the column edge
 
 
 class VoodooDelegate(QtWidgets.QStyledItemDelegate):
@@ -27,6 +28,7 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
         opt = QtWidgets.QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         model = self.model()
+        cell = QtCore.QRect(opt.rect)
 
         treeSel = bool(opt.state & QStyle.StateFlag.State_Selected)
         mayaSel = bool(index.data(MayaSelectedRole))
@@ -42,10 +44,17 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
             bg = model.qcolor("selectedTree")
         elif mayaSel:
             bg = model.qcolor("selectedMaya")
+        elif index.column() != VALUE_COL:
+            bg = model.qcolor("nameColumn")
 
         opt.state &= ~QStyle.StateFlag.State_Selected
         if bg is not None:
             opt.backgroundBrush = QtGui.QBrush(bg)
+        if index.column() == VALUE_COL:
+            # Fill the whole cell, then shift only the text right.
+            if bg is not None:
+                painter.fillRect(cell, bg)
+            opt.rect.adjust(VALUE_INDENT, 0, 0, 0)
         if fg is not None:
             opt.palette.setColor(QtGui.QPalette.ColorRole.Text, fg)
 
@@ -58,12 +67,14 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
             pen = QtGui.QPen(model.qcolor(name))
             pen.setWidth(2)
             painter.setPen(pen)
-            painter.drawRect(opt.rect.adjusted(1, 1, -1, -1))
+            painter.drawRect(cell.adjusted(1, 1, -1, -1))
             painter.restore()
 
     def sizeHint(self, option, index):
         s = super(VoodooDelegate, self).sizeHint(option, index)
         s.setHeight(max(18, min(s.height(), 20)))
+        if index.column() == VALUE_COL:
+            s.setWidth(s.width() + VALUE_INDENT)
         return s
 
     # ------------------------------------------------------------ editors
@@ -84,6 +95,7 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
             return combo
         editor = QtWidgets.QLineEdit(parent)
         editor.setFrame(False)
+        editor.setTextMargins(VALUE_INDENT, 0, 0, 0)
         return editor
 
     def _commitAndClose(self, editor):

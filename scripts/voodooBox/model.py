@@ -14,6 +14,7 @@ Tree shape:
         PlugItem                  compound children / existing array elements
 """
 
+import math
 import time
 from collections import defaultdict
 
@@ -27,6 +28,7 @@ StateRole = Qt.UserRole + 1
 MayaSelectedRole = Qt.UserRole + 2
 
 NAME_COL, VALUE_COL = 0, 1
+DRAG_KINDS = mu.NUMERIC_KINDS | {"bool", "enum"}
 
 
 class AttrContext(object):
@@ -797,21 +799,38 @@ class VoodooModel(QtCore.QAbstractItemModel):
         """Remember start values for a middle-drag. Returns the number of draggable plugs."""
         self._drag = []
         for it in items:
-            if it.isPlug and it.kind in mu.NUMERIC_KINDS and self.isSettable(it):
-                v = mu.readValue(it.plug, it.kind)
-                if v is not None:
-                    self._drag.append((it, it.path(), v, mu.dragRange(it.plug, it.kind, v)))
+            if not (it.isPlug and it.kind in DRAG_KINDS and self.isSettable(it)):
+                continue
+            v = mu.readValue(it.plug, it.kind)
+            if v is None:
+                continue
+            steps = None
+            if it.kind == "enum":
+                # Drag through the field list, so gaps in enum values are skipped.
+                steps = [f for f, _ in mu.enumFields(it.plug.attribute())]
+                if v not in steps:
+                    continue
+                v, limits = steps.index(v), (0, len(steps) - 1)
+            elif it.kind == "bool":
+                v, limits = int(v), (0, 1)
+            else:
+                limits = mu.dragRange(it.plug, it.kind, v)
+            self._drag.append((it, it.path(), v, limits, steps))
         return len(self._drag)
 
     def updateDrag(self, delta):
-        for it, path, base, (lo, hi) in self._drag or []:
+        for it, path, base, (lo, hi), steps in self._drag or []:
             v = base + delta
             if lo is not None:
                 v = max(v, lo)
             if hi is not None:
                 v = min(v, hi)
-            if it.kind == "int":
-                v = int(round(v))
+            if it.kind in ("int", "bool", "enum"):
+                v = int(math.floor(v + 0.5))
+            if steps is not None:
+                v = steps[v]
+            elif it.kind == "bool":
+                v = bool(v)
             try:
                 cmds.setAttr(path, v)
             except RuntimeError:
