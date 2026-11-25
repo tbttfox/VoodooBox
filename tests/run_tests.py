@@ -192,6 +192,16 @@ def run():
     cmds.undo()
     check(abs(cmds.getAttr(base + ".tx") - 2.0) < 1e-6, "one undo reverts the whole drag")
 
+    # Middle drag respects min/max and softMin/softMax
+    limNode = cmds.createNode("network")  # not in the tree, so the model's state is untouched
+    cmds.addAttr(limNode, ln="lim", at="double", min=-1, max=5, smn=0, smx=2)
+    limPlug = om.MSelectionList().add(limNode + ".lim").getPlug(0)
+    check(mu.dragRange(limPlug, "float", 1.0) == (0.0, 2.0), "soft limits clamp inside hard limits")
+    check(mu.dragRange(limPlug, "float", 3.0) == (0.0, 5.0), "past softMax the hard max applies")
+    check(mu.dragRange(limPlug, "float", -0.5) == (-1.0, 2.0), "past softMin the hard min applies")
+    check(mu.dragRange(om.MSelectionList().add(base + ".tx").getPlug(0), "distance", 0.0) == (None, None), "unlimited plug")
+    cmds.delete(limNode)
+
     # States
     cmds.setKeyframe(base + ".ty")
     cmds.setAttr(base + ".sx", lock=True)

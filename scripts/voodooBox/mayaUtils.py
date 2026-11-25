@@ -330,6 +330,44 @@ def readValue(plug, kind):
     return None
 
 
+_UI_UNIT = {
+    "distance": om.MDistance.uiUnit,
+    "angle": om.MAngle.uiUnit,
+    "time": om.MTime.uiUnit,
+}
+
+
+def dragRange(plug, kind, base):
+    """(lo, hi) in UI units that a middle-drag starting at `base` may reach; None is unbounded.
+
+    Hard min/max always clamp. A soft limit clamps too, unless `base` is already past it.
+    """
+    attr = plug.attribute()
+    if attr.hasFn(om.MFn.kUnitAttribute):
+        fn = om.MFnUnitAttribute(attr)
+    elif attr.hasFn(om.MFn.kNumericAttribute):
+        fn = om.MFnNumericAttribute(attr)
+    else:
+        return None, None
+
+    def get(has, getter):
+        try:
+            if not has():
+                return None
+            v = getter()
+        except RuntimeError:
+            return None
+        return v.asUnits(_UI_UNIT[kind]()) if kind in _UI_UNIT else float(v)
+
+    lo, hi = get(fn.hasMin, fn.getMin), get(fn.hasMax, fn.getMax)
+    smin, smax = get(fn.hasSoftMin, fn.getSoftMin), get(fn.hasSoftMax, fn.getSoftMax)
+    if smin is not None and base >= smin:
+        lo = smin if lo is None else max(lo, smin)
+    if smax is not None and base <= smax:
+        hi = smax if hi is None else min(hi, smax)
+    return lo, hi
+
+
 def formatValue(plug, kind, value, precision):
     if value is None:
         return ""

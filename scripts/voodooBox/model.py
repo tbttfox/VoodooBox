@@ -800,12 +800,16 @@ class VoodooModel(QtCore.QAbstractItemModel):
             if it.isPlug and it.kind in mu.NUMERIC_KINDS and self.isSettable(it):
                 v = mu.readValue(it.plug, it.kind)
                 if v is not None:
-                    self._drag.append((it, it.path(), v))
+                    self._drag.append((it, it.path(), v, mu.dragRange(it.plug, it.kind, v)))
         return len(self._drag)
 
     def updateDrag(self, delta):
-        for it, path, base in self._drag or []:
+        for it, path, base, (lo, hi) in self._drag or []:
             v = base + delta
+            if lo is not None:
+                v = max(v, lo)
+            if hi is not None:
+                v = min(v, hi)
             if it.kind == "int":
                 v = int(round(v))
             try:
