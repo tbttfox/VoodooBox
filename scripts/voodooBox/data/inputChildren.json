@@ -1,0 +1,4 @@
+{
+  "blendFalloff": ["weightFunction"],
+  "geometryFilter": ["weightFunction"]
+}

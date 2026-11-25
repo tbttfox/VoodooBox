@@ -1,0 +1,17 @@
+{
+  "blendShape": {
+    "inputTarget": {"sourceNodeType": "mesh", "defaultPlug": "worldMesh"}
+  },
+  "cluster": {
+    "matrix": {"sourceNodeType": "transform", "defaultPlug": "worldMatrix"}
+  },
+  "skinCluster": {
+    "matrix": {"sourceNodeType": "joint", "defaultPlug": "worldMatrix"}
+  },
+  "geometryFilter": {
+    "weightFunction": {"defaultPlug": "outputWeightFunction"}
+  },
+  "blendFalloff": {
+    "weightFunction": {"defaultPlug": "outputWeightFunction"}
+  }
+}

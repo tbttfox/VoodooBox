@@ -1,0 +1,817 @@
+"""Lazily populated item model for VoodooBox.
+
+Every item computes a cheap list of child "specs" the first time Qt asks about
+its children, then creates real child items in batches from fetchMore(). When a
+batch hits the count or time limit, a MoreItem row is appended so the user
+decides whether to keep going.
+
+Tree shape:
+    NodeItem (root, any node)
+      NodeItem (shape)            transforms list their non-intermediate shapes
+        NodeItem (deformer)       shapes list their deformer chain
+          NodeItem (input)        nodes connected into inputChildren.json attributes
+      PlugItem                    top-level attributes that pass the visibility filter
+        PlugItem                  compound children / existing array elements
+"""
+
+import time
+from collections import defaultdict
+
+import maya.api.OpenMaya as om
+from maya import cmds
+
+from . import mayaUtils as mu
+from .qt import QtCore, QtGui, Qt
+
+StateRole = Qt.UserRole + 1
+MayaSelectedRole = Qt.UserRole + 2
+
+NAME_COL, VALUE_COL = 0, 1
+
+
+class AttrContext(object):
+    """Per-node attribute filter: default visibility plus the text filter.
+
+    classify() returns (show, visAll, textAll, dim). visAll/textAll mean every
+    descendant passes that half of the filter; dim means the plug is only shown
+    because "show all" is on.
+    """
+
+    def __init__(self, model, obj, nodeType):
+        fn = om.MFnDependencyNode(obj)
+        cfg = model.config
+        listed = set(cfg.visibleAttrs(nodeType, obj))
+        listed.update(cfg.rulesFor(nodeType))  # quick-connect targets are always useful
+        text = model.filterText.strip().lower()
+        matched = set()
+        for i in range(fn.attributeCount()):
+            fa = om.MFnAttribute(fn.attribute(i))
+            if fa.dynamic and not fa.hidden and (fa.keyable or fa.channelBox):
+                listed.add(fa.name)
+            if text and (text in fa.name.lower() or text in fa.shortName.lower()):
+                matched.add(fa.name)
+
+        # aliases (blendShape target names) match individual array elements
+        self.aliasElems = defaultdict(set)
+        if text:
+            try:
+                aliases = fn.getAliasList()
+            except RuntimeError:
+                aliases = []
+            for alias, real in aliases:
+                if text in alias.lower() and real.endswith("]") and "." not in real:
+                    base, _, idx = real[:-1].partition("[")
+                    try:
+                        self.aliasElems[base].add(int(idx))
+                    except ValueError:
+                        pass
+
+        self.listed = listed
+        self.listedAnc = mu.attrAncestors(fn, listed)
+        self.text = text
+        self.matched = matched
+        self.matchedAnc = mu.attrAncestors(fn, matched) | set(self.aliasElems)
+
+    def classify(self, name, parentVisAll, parentTextAll, showAll):
+        if parentVisAll or name in self.listed:
+            vis, visAll = True, True
+        elif name in self.listedAnc:
+            vis, visAll = True, False
+        else:
+            vis, visAll = False, False
+
+        if not self.text or parentTextAll or name in self.matched:
+            txt, textAll = True, True
+        elif name in self.matchedAnc:
+            txt, textAll = True, False
+        else:
+            txt, textAll = False, False
+
+        return (vis or showAll) and txt, visAll, textAll, not vis
+
+
+class BaseItem(object):
+    isNode = isPlug = isMore = False
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.children = []
+        self.row = 0
+        self._specs = None
+        self._next = 0  # specs consumed so far
+        self.blocked = False  # a MoreItem is waiting for the user
+
+    def key(self):
+        return ("root",)
+
+    def buildSpecs(self, model):
+        return []
+
+    def specKey(self, spec):
+        return spec[0:2]
+
+    def makeChild(self, model, spec):
+        return None
+
+    def specs(self, model):
+        if self._specs is None:
+            self._specs = self.buildSpecs(model)
+        return self._specs
+
+    def nodeAncestors(self):
+        out = set()
+        p = self
+        while p is not None:
+            if p.isNode:
+                out.add(p.hash)
+            p = p.parent
+        return out
+
+
+class NodeItem(BaseItem):
+    isNode = True
+
+    def __init__(self, parent, handle, role="root", via=None):
+        super(NodeItem, self).__init__(parent)
+        self.handle = handle
+        self.hash = handle.hashCode()
+        self.role = role  # root | shape | deformer | input
+        self.via = via  # destination MPlug for input children
+        self.typeName = mu.typeName(handle.object())
+        self.ctx = None
+
+    def key(self):
+        return ("n", self.hash, self.role)
+
+    def alive(self):
+        return self.handle.isValid()
+
+    def _childNodes(self, model):
+        obj = self.handle.object()
+        out = []
+        if obj.hasFn(om.MFn.kTransform):
+            out.extend((s, "shape", None) for s in mu.shapes(obj))
+        if obj.hasFn(om.MFn.kShape):
+            chain = mu.deformerChain(obj)
+            if model.config.get("deformerOrder") != "stack":
+                chain.reverse()
+            out.extend((d, "deformer", None) for d in chain)
+        attrs = model.config.inputChildAttrs(self.typeName)
+        if attrs:
+            out.extend((n, "input", dst) for n, dst in mu.inputChildren(obj, attrs))
+        return out
+
+    def buildSpecs(self, model):
+        if not self.alive():
+            return []
+        obj = self.handle.object()
+        specs = []
+        skip = self.nodeAncestors()
+        for child, role, via in self._childNodes(model):
+            h = om.MObjectHandle(child)
+            if h.hashCode() in skip:
+                continue
+            specs.append(("n", (h.hashCode(), role), h, role, via))
+
+        self.ctx = ctx = AttrContext(model, obj, self.typeName)
+        fn = om.MFnDependencyNode(obj)
+        showAll = model.showAll
+        for i in range(fn.attributeCount()):
+            attr = fn.attribute(i)
+            fa = om.MFnAttribute(attr)
+            if not fa.parent.isNull():
+                continue
+            show, visAll, textAll, dim = ctx.classify(fa.name, False, False, showAll)
+            if show:
+                specs.append(("a", fa.name, attr, visAll, textAll, dim))
+        return specs
+
+    def makeChild(self, model, spec):
+        if spec[0] == "n":
+            _, _, h, role, via = spec
+            if not h.isValid():
+                return None
+            return NodeItem(self, h, role, via)
+        _, name, attr, visAll, textAll, dim = spec
+        plug = om.MFnDependencyNode(self.handle.object()).findPlug(attr, False)
+        return PlugItem(self, self.handle, plug, self.ctx, visAll, textAll, dim)
+
+
+class PlugItem(BaseItem):
+    isPlug = True
+
+    def __init__(self, parent, handle, plug, ctx, visAll, textAll, dim):
+        super(PlugItem, self).__init__(parent)
+        self.handle = handle
+        self.plug = plug
+        self.ctx = ctx
+        self.visAll = visAll
+        self.textAll = textAll
+        self.dim = dim
+        self.kind = mu.plugKind(plug)
+        fa = om.MFnAttribute(plug.attribute())
+        self.attrName = fa.name
+        self.shortAttrName = fa.shortName
+        self.dynamic = fa.dynamic
+        self.index = plug.logicalIndex() if plug.isElement else None
+        self.name = None  # display name cache
+
+    def key(self):
+        if self.index is not None:
+            return ("e", self.index)
+        return ("a", self.attrName)
+
+    def alive(self):
+        return self.handle.isValid()
+
+    @property
+    def node(self):
+        return self.handle.object()
+
+    def path(self):
+        return mu.plugPath(self.handle.object(), self.plug)
+
+    def buildSpecs(self, model):
+        if not self.alive():
+            return []
+        if self.kind == "array":
+            try:
+                indices = self.plug.getExistingArrayAttributeIndices()
+            except RuntimeError:
+                return []
+            keep = self.ctx.aliasElems.get(self.attrName) if (self.ctx.text and not self.textAll) else None
+            if keep is not None and self.attrName not in self.ctx.matched:
+                return [("e", i, True) for i in indices if i in keep]
+            return [("e", i, self.textAll) for i in indices]
+        if self.plug.isCompound:
+            out = []
+            showAll = model.showAll
+            for i in range(self.plug.numChildren()):
+                name = om.MFnAttribute(self.plug.child(i).attribute()).name
+                show, visAll, textAll, dim = self.ctx.classify(name, self.visAll, self.textAll, showAll)
+                if show:
+                    out.append(("c", name, i, visAll, textAll, dim))
+            return out
+        return []
+
+    def makeChild(self, model, spec):
+        if spec[0] == "e":
+            _, idx, textAll = spec
+            plug = self.plug.elementByLogicalIndex(idx)
+            return PlugItem(self, self.handle, plug, self.ctx, self.visAll, textAll, self.dim)
+        _, name, i, visAll, textAll, dim = spec
+        return PlugItem(self, self.handle, self.plug.child(i), self.ctx, visAll, textAll, dim)
+
+
+class MoreItem(BaseItem):
+    """Placeholder row shown when a batch stopped early."""
+
+    isMore = True
+
+    def __init__(self, parent, shown, total, timedOut):
+        super(MoreItem, self).__init__(parent)
+        self.shown = shown
+        self.total = total
+        self.timedOut = timedOut
+
+    def key(self):
+        return ("more",)
+
+    def text(self):
+        why = "stopped after the time limit" if self.timedOut else "batch limit reached"
+        return "⚠ %d of %d shown (%s). Double-click to load more" % (self.shown, self.total, why)
+
+
+class VoodooModel(QtCore.QAbstractItemModel):
+    def __init__(self, config, parent=None):
+        super(VoodooModel, self).__init__(parent)
+        self.config = config
+        self.root = BaseItem(None)
+        self.showAll = bool(config.get("showAll"))
+        self.showSources = bool(config.get("showSources"))
+        self.filterText = ""
+        self.mayaSelected = set()  # node hash codes
+        self.nodeItems = defaultdict(list)  # hash -> [NodeItem]
+        self._niceNames = {}
+        self._icons = {}
+        self._colors = {}
+        self._drag = None
+
+    # ------------------------------------------------------------ helpers
+
+    def itemFromIndex(self, index):
+        if index.isValid():
+            return index.internalPointer()
+        return self.root
+
+    def indexFor(self, item, column=0):
+        if item is None or item is self.root:
+            return QtCore.QModelIndex()
+        return self.createIndex(item.row, column, item)
+
+    def qcolor(self, name):
+        c = self._colors.get(name)
+        if c is None:
+            c = self._colors[name] = QtGui.QColor(*self.config.color(name))
+        return c
+
+    def resetColors(self):
+        self._colors = {}
+
+    def _register(self, item):
+        if item.isNode:
+            self.nodeItems[item.hash].append(item)
+
+    def _unregisterTree(self, item):
+        stack = [item]
+        while stack:
+            it = stack.pop()
+            if it.isNode:
+                items = self.nodeItems.get(it.hash)
+                if items is not None:
+                    try:
+                        items.remove(it)
+                    except ValueError:
+                        pass
+                    if not items:
+                        del self.nodeItems[it.hash]
+            stack.extend(it.children)
+
+    def watchedNodes(self):
+        """{hash: MObjectHandle} for every node with a realized item."""
+        return {h: items[0].handle for h, items in self.nodeItems.items() if items and items[0].alive()}
+
+    def _insertChildren(self, parent, items):
+        if not items:
+            return
+        first = len(parent.children)
+        self.beginInsertRows(self.indexFor(parent), first, first + len(items) - 1)
+        for n, it in enumerate(items):
+            it.row = first + n
+            it.parent = parent
+        parent.children.extend(items)
+        self.endInsertRows()
+        for it in items:
+            self._register(it)
+
+    def _removeChildren(self, parent, first, last):
+        self.beginRemoveRows(self.indexFor(parent), first, last)
+        removed = parent.children[first : last + 1]
+        del parent.children[first : last + 1]
+        for n in range(first, len(parent.children)):
+            parent.children[n].row = n
+        self.endRemoveRows()
+        for it in removed:
+            self._unregisterTree(it)
+
+    def _removeMore(self, item):
+        if item.children and item.children[-1].isMore:
+            n = len(item.children) - 1
+            self._removeChildren(item, n, n)
+
+    # ------------------------------------------------------------ roots
+
+    def rootItems(self):
+        return list(self.root.children)
+
+    def addRoots(self, objs):
+        have = {c.hash for c in self.root.children}
+        new = []
+        for obj in objs:
+            h = om.MObjectHandle(obj)
+            if h.hashCode() in have:
+                continue
+            have.add(h.hashCode())
+            new.append(NodeItem(self.root, h, "root"))
+        self._insertChildren(self.root, new)
+        return new
+
+    def setRoots(self, objs):
+        self.clear()
+        return self.addRoots(objs)
+
+    def removeRoots(self, items):
+        for it in sorted(set(items), key=lambda i: i.row, reverse=True):
+            if it.parent is self.root and it.row < len(self.root.children) and self.root.children[it.row] is it:
+                self._removeChildren(self.root, it.row, it.row)
+
+    def clear(self):
+        self.beginResetModel()
+        for it in self.root.children:
+            self._unregisterTree(it)
+        self.root.children = []
+        self.nodeItems.clear()
+        self.endResetModel()
+
+    def rebuildAll(self):
+        """Drop every realized child (keeping roots) so filters re-apply."""
+        self.beginResetModel()
+        self._niceNames = {}
+        for r in self.root.children:
+            for c in r.children:
+                self._unregisterTree(c)
+            r.children = []
+            r._specs = None
+            r._next = 0
+            r.blocked = False
+        self.endResetModel()
+
+    # ------------------------------------------------------------ lazy loading
+
+    def hasChildren(self, parent=QtCore.QModelIndex()):
+        item = self.itemFromIndex(parent)
+        if item is self.root:
+            return bool(item.children)
+        if item.isMore:
+            return False
+        if item.children:
+            return True
+        return bool(item.specs(self))
+
+    def canFetchMore(self, parent):
+        item = self.itemFromIndex(parent)
+        if item is self.root or item.isMore or item.blocked:
+            return False
+        return item._next < len(item.specs(self))
+
+    def fetchMore(self, parent):
+        item = self.itemFromIndex(parent)
+        if item is self.root or item.isMore:
+            return
+        self._realize(item, self.config.get("fetchBatch"), self.config.get("fetchTimeout"))
+
+    def _realize(self, item, limit, timeout):
+        specs = item.specs(self)
+        start = item._next
+        if start >= len(specs):
+            return
+        # Views call fetchMore() from inside row insert/remove notifications.
+        # Stay blocked until this batch is in so those calls can't run a batch of their own.
+        item.blocked = True
+        try:
+            self._removeMore(item)
+            t0 = time.perf_counter()
+            new = []
+            i = start
+            timedOut = False
+            while i < len(specs):
+                if limit and len(new) >= limit:
+                    break
+                child = item.makeChild(self, specs[i])
+                i += 1
+                if child is not None:
+                    new.append(child)
+                if timeout and (i - start) % 16 == 0 and time.perf_counter() - t0 > timeout:
+                    timedOut = i < len(specs)
+                    break
+            item._next = i
+            self._insertChildren(item, new)
+            if i < len(specs):
+                self._insertChildren(item, [MoreItem(item, i, len(specs), timedOut)])
+        finally:
+            item.blocked = item._next < len(specs)
+
+    def loadMore(self, moreItem, everything=False):
+        parent = moreItem.parent
+        if parent is None:
+            return
+        if everything:
+            self._realize(parent, None, None)
+        else:
+            self._realize(parent, self.config.get("fetchBatch"), self.config.get("fetchTimeout"))
+
+    def findChild(self, item, key):
+        """Child with this key, realizing the first batch if needed."""
+        if not item.children and item is not self.root:
+            self.fetchMore(self.indexFor(item))
+        for c in item.children:
+            if c.key() == key:
+                return c
+        return None
+
+    # ------------------------------------------------------------ scene changes
+
+    def resync(self, item):
+        """Rebuild an item's children if its spec list changed. Returns True if it did."""
+        if item._specs is None:
+            return False
+        new = item.buildSpecs(self)
+        if [item.specKey(s) for s in new] == [item.specKey(s) for s in item._specs]:
+            return False
+        wasFetched = item._next > 0
+        if item.children:
+            self._removeChildren(item, 0, len(item.children) - 1)
+        item._specs = new
+        item._next = 0
+        item.blocked = False
+        idx = self.indexFor(item)
+        if wasFetched:
+            self.fetchMore(idx)
+        else:
+            self.dataChanged.emit(idx, self.indexFor(item, VALUE_COL))
+        return True
+
+    def resyncNodes(self, hashes):
+        """Re-check structure for nodes whose connections or attributes changed."""
+        todo = []
+        seen = set()
+
+        def add(it):
+            if id(it) not in seen:
+                seen.add(id(it))
+                todo.append(it)
+
+        for h in hashes:
+            for item in list(self.nodeItems.get(h, [])):
+                add(item)
+                if item.parent is not None and item.parent.isNode:
+                    add(item.parent)  # deformer chains and input lists live on the parent
+                stack = list(item.children)
+                while stack:
+                    c = stack.pop()
+                    if c.isPlug:
+                        if c.kind == "array":
+                            add(c)
+                        stack.extend(c.children)
+        for item in todo:
+            if self._attached(item) and item.alive():
+                self.resync(item)
+
+    def _attached(self, item):
+        p = item.parent
+        while p is not None:
+            if item.row >= len(p.children) or p.children[item.row] is not item:
+                return False
+            item, p = p, p.parent
+        return item is self.root
+
+    def pruneDead(self):
+        """Remove items whose node was deleted."""
+        dead = [it for items in self.nodeItems.values() for it in items if not it.alive()]
+        for it in dead:
+            if self._attached(it):
+                self._removeChildren(it.parent, it.row, it.row)
+        for h in [h for h, items in self.nodeItems.items() if not items]:
+            del self.nodeItems[h]
+
+    def setMayaSelected(self, hashes):
+        self.mayaSelected = set(hashes)
+
+    # ------------------------------------------------------------ display
+
+    def plugName(self, item):
+        try:
+            alias = om.MFnDependencyNode(item.node).plugsAlias(item.plug)
+        except RuntimeError:
+            alias = ""
+        if alias:
+            return alias
+        if item.name is None:
+            if item.index is not None:
+                item.name = "[%d]" % item.index
+            else:
+                mode = self.config.get("nameMode")
+                if mode == "long":
+                    item.name = item.attrName
+                elif mode == "short":
+                    item.name = item.shortAttrName
+                else:
+                    item.name = self._niceName(item)
+        return item.name
+
+    def _niceName(self, item):
+        parentNode = item.parent
+        while parentNode is not None and not parentNode.isNode:
+            parentNode = parentNode.parent
+        nodeType = parentNode.typeName if parentNode is not None else ""
+        key = (nodeType, item.attrName, item.dynamic and item.handle.hashCode())
+        name = self._niceNames.get(key)
+        if name is None:
+            try:
+                name = cmds.attributeQuery(item.attrName, node=mu.nodePath(item.node), niceName=True)
+            except RuntimeError:
+                name = item.attrName
+            self._niceNames[key] = name
+        return name
+
+    def ownerNode(self, item):
+        p = item
+        while p is not None and not p.isNode:
+            p = p.parent
+        return p
+
+    def formatSource(self, item, src):
+        srcNode = src.node()
+        owner = self.ownerNode(item)
+        rule = self.config.findRule(owner.typeName, mu.attrChain(item.plug)) if owner else None
+        name = mu.nodeName(srcNode)
+        if rule and mu.matchesRule(self.config, src, rule):
+            return name
+        return name + "." + src.partialName(False, True, True, False, False, True)
+
+    def plugValueText(self, item):
+        plug = item.plug
+        kind = item.kind
+        src = mu.realSource(plug)
+        simple = kind in mu.SIMPLE_KINDS
+        if src is not None and (not simple or self.showSources):
+            return self.formatSource(item, src)
+        prec = self.config.get("precision")
+        if simple:
+            return mu.formatValue(plug, kind, mu.readValue(plug, kind), prec)
+        if kind == "compound":
+            n = plug.numChildren()
+            if n <= 4:
+                parts = []
+                for i in range(n):
+                    c = plug.child(i)
+                    ck = mu.plugKind(c)
+                    if ck not in mu.NUMERIC_KINDS and ck != "bool":
+                        return ""
+                    parts.append(mu.formatValue(c, ck, mu.readValue(c, ck), prec))
+                return ", ".join(parts)
+            return ""
+        if kind == "array":
+            return "[%d]" % plug.numElements()
+        return ""
+
+    def plugStateOf(self, item):
+        return mu.plugState(item.plug, mu.realSource(item.plug))
+
+    def isSettable(self, item):
+        if not item.isPlug or item.kind not in mu.SIMPLE_KINDS or not item.alive():
+            return False
+        if item.plug.isLocked:
+            return False
+        state = self.plugStateOf(item)
+        return state in (None, "keyed")
+
+    def nodeIcon(self, typeName):
+        icon = self._icons.get(typeName)
+        if icon is None:
+            icon = QtGui.QIcon()
+            if QtGui.QGuiApplication.instance() is not None:
+                for path in (":/out_%s.png" % typeName, ":/%s.svg" % typeName):
+                    pm = QtGui.QPixmap(path)
+                    if not pm.isNull():
+                        icon = QtGui.QIcon(pm)
+                        break
+            self._icons[typeName] = icon
+        return icon
+
+    def _tooltip(self, item):
+        if item.isNode:
+            lines = ["%s (%s)" % (mu.nodePath(item.handle.object()), item.typeName)]
+            if item.via is not None:
+                try:
+                    lines.append("connected into %s" % item.via.partialName(True, True, True, False, True, True))
+                except RuntimeError:
+                    pass
+            return "\n".join(lines)
+        lines = [item.path(), "type: %s" % item.kind]
+        src = mu.directSource(item.plug)
+        if src is not None:
+            lines.append("input: %s" % src.partialName(True, True, True, False, True, True))
+        state = self.plugStateOf(item)
+        if state:
+            lines.append("state: %s" % state)
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------ Qt model API
+
+    def index(self, row, column, parent=QtCore.QModelIndex()):
+        item = self.itemFromIndex(parent)
+        if 0 <= row < len(item.children) and 0 <= column < 2:
+            return self.createIndex(row, column, item.children[row])
+        return QtCore.QModelIndex()
+
+    def parent(self, index):
+        if not index.isValid():
+            return QtCore.QModelIndex()
+        p = index.internalPointer().parent
+        if p is None or p is self.root:
+            return QtCore.QModelIndex()
+        return self.createIndex(p.row, 0, p)
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        if parent.isValid() and parent.column() != 0:
+            return 0
+        return len(self.itemFromIndex(parent).children)
+
+    def columnCount(self, parent=QtCore.QModelIndex()):
+        return 2
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return ("Channel", "Value")[section]
+        return None
+
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.NoItemFlags
+        f = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+        item = index.internalPointer()
+        if index.column() == VALUE_COL and item.isPlug and self.isSettable(item):
+            f |= Qt.ItemIsEditable
+        return f
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        item = index.internalPointer()
+        col = index.column()
+
+        if item.isMore:
+            if col == NAME_COL and role == Qt.DisplayRole:
+                return item.text()
+            if role == Qt.ForegroundRole:
+                return QtGui.QBrush(self.qcolor("warningText"))
+            if role == Qt.ToolTipRole:
+                return "Double-click to load the next batch.\nRight-click for Load All."
+            return None
+
+        if not item.alive():
+            return "<deleted>" if (role == Qt.DisplayRole and col == NAME_COL) else None
+
+        try:
+            if item.isNode:
+                return self._nodeData(item, col, role)
+            return self._plugData(item, col, role)
+        except RuntimeError:
+            return None
+
+    def _nodeData(self, item, col, role):
+        if role == Qt.DisplayRole:
+            if col == NAME_COL:
+                return mu.nodeName(item.handle.object())
+            return item.typeName
+        if role == Qt.FontRole:
+            f = QtGui.QFont()
+            f.setBold(item.role in ("root", "shape"))
+            return f
+        if role == Qt.ForegroundRole and col == VALUE_COL:
+            return QtGui.QBrush(self.qcolor("dimText"))
+        if role == Qt.DecorationRole and col == NAME_COL:
+            return self.nodeIcon(item.typeName)
+        if role == MayaSelectedRole:
+            return item.hash in self.mayaSelected
+        if role == Qt.ToolTipRole:
+            return self._tooltip(item)
+        return None
+
+    def _plugData(self, item, col, role):
+        if role == Qt.DisplayRole:
+            if col == NAME_COL:
+                return self.plugName(item)
+            return self.plugValueText(item)
+        if role == Qt.EditRole and col == VALUE_COL:
+            return mu.formatValue(item.plug, item.kind, mu.readValue(item.plug, item.kind), self.config.get("precision"))
+        if role == StateRole and col == VALUE_COL:
+            return self.plugStateOf(item)
+        if role == Qt.ForegroundRole and (item.dim or (col == VALUE_COL and item.kind not in mu.SIMPLE_KINDS)):
+            return QtGui.QBrush(self.qcolor("dimText"))
+        if role == Qt.TextAlignmentRole and col == NAME_COL and self.config.get("rightAlignNames"):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ToolTipRole:
+            return self._tooltip(item)
+        return None
+
+    # ------------------------------------------------------------ edits
+
+    def setPlugValues(self, items, text):
+        """Apply typed input to every item (relative ops are per channel). Returns errors."""
+        errors = []
+        with mu.undoChunk("VoodooBox Set Value"):
+            for it in items:
+                if not self.isSettable(it):
+                    continue
+                try:
+                    current = mu.readValue(it.plug, it.kind)
+                    value = mu.parseInput(text, it.kind, it.plug, current)
+                    mu.setValue(it.path(), it.kind, value)
+                except (ValueError, RuntimeError, ZeroDivisionError) as e:
+                    errors.append("%s: %s" % (it.path(), e))
+        return errors
+
+    def beginDrag(self, items):
+        """Remember start values for a middle-drag. Returns the number of draggable plugs."""
+        self._drag = []
+        for it in items:
+            if it.isPlug and it.kind in mu.NUMERIC_KINDS and self.isSettable(it):
+                v = mu.readValue(it.plug, it.kind)
+                if v is not None:
+                    self._drag.append((it, it.path(), v))
+        return len(self._drag)
+
+    def updateDrag(self, delta):
+        for it, path, base in self._drag or []:
+            v = base + delta
+            if it.kind == "int":
+                v = int(round(v))
+            try:
+                cmds.setAttr(path, v)
+            except RuntimeError:
+                pass
+
+    def endDrag(self):
+        self._drag = None
