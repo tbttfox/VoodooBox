@@ -20,6 +20,8 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
     def __init__(self, view):
         super(VoodooDelegate, self).__init__(view)
         self.view = view
+        self.autoOpen = False  # the view is opening the shared editor itself: no combo popup
+        self.openEditor = self.openIndex = None
 
     def model(self):
         return self.view.model()
@@ -45,7 +47,7 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
         elif mayaSel:
             bg = model.qcolor("selectedMaya")
         elif index.column() != VALUE_COL:
-            bg = model.qcolor("nameColumn")
+            bg = model.nameBackground(index.internalPointer())
 
         opt.state &= ~QStyle.StateFlag.State_Selected
         if bg is not None:
@@ -84,38 +86,54 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
         if item is None or not item.isPlug:
             return None
         if item.kind in ("bool", "enum"):
-            combo = QtWidgets.QComboBox(parent)
+            editor = QtWidgets.QComboBox(parent)
             if item.kind == "bool":
-                combo.addItem("off", False)
-                combo.addItem("on", True)
+                editor.addItem("off", False)
+                editor.addItem("on", True)
             else:
                 for value, name in mu.enumFields(item.plug.attribute()):
-                    combo.addItem(name, value)
-            combo.activated.connect(lambda *_: self._commitAndClose(combo))
-            return combo
-        editor = QtWidgets.QLineEdit(parent)
-        editor.setFrame(False)
-        editor.setTextMargins(VALUE_INDENT, 0, 0, 0)
+                    editor.addItem(name, value)
+            editor.activated.connect(lambda *_: self._pickAndClose(editor))
+        else:
+            editor = QtWidgets.QLineEdit(parent)
+            editor.setFrame(False)
+            editor.setTextMargins(VALUE_INDENT, 0, 0, 0)
+        editor.installEventFilter(self.view.editorForwarder)
+        self.openEditor, self.openIndex = editor, QtCore.QPersistentModelIndex(index)
         return editor
 
-    def _commitAndClose(self, editor):
+    def destroyEditor(self, editor, index):
+        if editor is self.openEditor:
+            self.openEditor = self.openIndex = None
+        super(VoodooDelegate, self).destroyEditor(editor, index)
+
+    def _pickAndClose(self, editor):
+        editor.setProperty("picked", True)
         self.commitData.emit(editor)
         self.closeEditor.emit(editor, QtWidgets.QAbstractItemDelegate.EndEditHint.NoHint)
 
     def setEditorData(self, editor, index):
+        """Also called to refresh an open editor, so never overwrite what the user has typed."""
         text = index.data(Qt.EditRole) or ""
+        opening = not editor.property("opened")
+        editor.setProperty("opened", True)
         if isinstance(editor, QtWidgets.QComboBox):
-            i = editor.findText(text)
-            editor.setCurrentIndex(max(i, 0))
-            QtCore.QTimer.singleShot(0, editor.showPopup)
-        else:
+            editor.setCurrentIndex(max(editor.findText(text), 0))
+            if opening and not self.autoOpen:
+                QtCore.QTimer.singleShot(0, editor.showPopup)
+        elif not editor.isModified():
             editor.setText(text)
             editor.selectAll()
 
     def setModelData(self, editor, model, index):
+        # Only real edits: a shared editor losing focus must not copy its value onto the selection
         if isinstance(editor, QtWidgets.QComboBox):
+            if not editor.property("picked"):
+                return
             text = editor.currentText()
         else:
+            if not editor.isModified():
+                return
             text = editor.text()
         if text.strip() or index.internalPointer().kind == "string":
             self.view.commitEdit(index, text)

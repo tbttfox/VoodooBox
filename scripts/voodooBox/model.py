@@ -14,6 +14,7 @@ Tree shape:
         PlugItem                  compound children / existing array elements
 """
 
+import html
 import math
 import time
 from collections import defaultdict
@@ -29,6 +30,7 @@ MayaSelectedRole = Qt.UserRole + 2
 
 NAME_COL, VALUE_COL = 0, 1
 DRAG_KINDS = mu.NUMERIC_KINDS | {"bool", "enum"}
+FLOAT_KINDS = frozenset(("float", "distance", "angle", "time"))  # all shown as plain floats
 
 
 class AttrContext(object):
@@ -316,6 +318,17 @@ class VoodooModel(QtCore.QAbstractItemModel):
         if c is None:
             c = self._colors[name] = QtGui.QColor(*self.config.color(name))
         return c
+
+    def depthColor(self, depth):
+        return self.qcolor("nameColumnAlt" if depth % 2 else "nameColumn")
+
+    def depth(self, item):
+        """0 for roots."""
+        d = -1
+        while item is not None and item is not self.root:
+            d += 1
+            item = item.parent
+        return d
 
     def resetColors(self):
         self._colors = {}
@@ -648,6 +661,19 @@ class VoodooModel(QtCore.QAbstractItemModel):
         state = self.plugStateOf(item)
         return state in (None, "keyed")
 
+    def editGroup(self, item):
+        """Items in the same group can share one editor: the same text means the same thing."""
+        if item.kind in FLOAT_KINDS:
+            return "float"
+        if item.kind == "enum":
+            return ("enum", tuple(mu.enumFields(item.plug.attribute())))
+        return item.kind
+
+    def isMatrixEditable(self, item):
+        if not (item.isPlug and item.kind == "matrix" and item.alive()) or item.plug.isLocked:
+            return False
+        return mu.directSource(item.plug) is None and om.MFnAttribute(item.plug.attribute()).writable
+
     def nodeIcon(self, typeName):
         icon = self._icons.get(typeName)
         if icon is None:
@@ -660,6 +686,22 @@ class VoodooModel(QtCore.QAbstractItemModel):
                         break
             self._icons[typeName] = icon
         return icon
+
+    def nameBackground(self, item):
+        """Depth colour, lightly tinted by item type (plain attributes stay untinted)."""
+        base = self.depthColor(self.depth(item))
+        if item.isNode:
+            tint = self.qcolor("tintNode")
+        elif item.isPlug and item.kind in ("array", "compound"):
+            tint = self.qcolor("tint" + item.kind.capitalize())
+        else:
+            return base
+        a = tint.alphaF()  # the tint's alpha is its strength
+        return QtGui.QColor.fromRgbF(
+            base.redF() + (tint.redF() - base.redF()) * a,
+            base.greenF() + (tint.greenF() - base.greenF()) * a,
+            base.blueF() + (tint.blueF() - base.blueF()) * a,
+        )
 
     def _tooltip(self, item):
         if item.isNode:
@@ -677,6 +719,15 @@ class VoodooModel(QtCore.QAbstractItemModel):
         state = self.plugStateOf(item)
         if state:
             lines.append("state: %s" % state)
+        if item.kind == "matrix":
+            m = mu.readMatrix(item.path())
+            if m:
+                prec = self.config.get("precision")
+                cells = [mu.formatValue(None, "float", v, prec) for v in m]
+                w = max(len(c) for c in cells)
+                lines.append("")
+                lines.extend("  ".join(c.rjust(w) for c in cells[r * 4 : r * 4 + 4]) for r in range(4))
+                return "<pre>%s</pre>" % html.escape("\n".join(lines))  # monospace keeps columns aligned
         return "\n".join(lines)
 
     # ------------------------------------------------------------ Qt model API

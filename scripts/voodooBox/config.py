@@ -46,7 +46,12 @@ DEFAULT_COLORS = {
     "selectedBoth": [74, 158, 128],
     "dimText": [130, 130, 130],
     "warningText": [235, 160, 60],
-    "nameColumn": [58, 58, 58],
+    "nameColumn": [58, 58, 58],  # even depths (roots are depth 0)
+    "nameColumnAlt": [68, 68, 68],  # odd depths
+    # Name-cell tints by item type; the 4th value is the strength (0-255)
+    "tintNode": [110, 150, 200, 45],
+    "tintCompound": [200, 155, 85, 45],
+    "tintArray": [130, 185, 110, 45],
 }
 
 DEFAULT_SETTINGS = {

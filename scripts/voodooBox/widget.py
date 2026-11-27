@@ -214,7 +214,7 @@ class VoodooBoxWidget(*_BASES):
         if dlg.exec_():
             dlg.apply()
             self.model.resetColors()
-            self.view.dragFilter.dragSensitivity = int(self.config.get("dragSensitivity") or 2)
+            self.view.applyDragSettings()
             self._installShortcut()
             self._rebuildKeepingState()
 
@@ -499,6 +499,7 @@ class VoodooBoxWidget(*_BASES):
             self._pendWatch = False
             self._syncWatched()
         self.view.viewport().update()
+        self.view.refreshEditor()
 
     # ------------------------------------------------------------ teardown
 
@@ -508,6 +509,7 @@ class VoodooBoxWidget(*_BASES):
         self._cleaned = True
         self._timer.stop()
         self.view.closeDrag()
+        self.view.unhookViewports()
         self._callbacks.removeAll()
         if self._shortcut is not None:
             self._shortcut.setEnabled(False)

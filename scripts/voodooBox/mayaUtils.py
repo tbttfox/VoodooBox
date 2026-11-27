@@ -443,6 +443,14 @@ def parseInput(text, kind, plug, current):
     return value
 
 
+def readMatrix(path):
+    """The 16 values of a matrix plug, row major, or None."""
+    try:
+        return cmds.getAttr(path)
+    except (RuntimeError, ValueError):
+        return None
+
+
 def setValue(path, kind, value):
     if kind == "string":
         cmds.setAttr(path, value, type="string")
