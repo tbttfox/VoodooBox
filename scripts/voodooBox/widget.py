@@ -84,9 +84,12 @@ class VoodooBoxWidget(*_BASES):
         self._shortcut = None
 
         self._pendSelection = False
+        self._pendRepaint = False  # values, names or states may have changed
         self._pendPrune = False
         self._pendResync = set()
         self._pendWatch = False
+        self._scheduled = False  # mirrors _timer.isActive() without a Qt call per callback
+        self._channelBoxPaths = None
         self._timer = QtCore.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(15)
@@ -207,6 +210,7 @@ class VoodooBoxWidget(*_BASES):
         if rebuild:
             self._rebuildKeepingState()
         else:
+            self.model.invalidate()
             self.view.viewport().update()
 
     def openSettings(self):
@@ -257,6 +261,7 @@ class VoodooBoxWidget(*_BASES):
     def _setShowSources(self, on):
         self.config.set("showSources", bool(on))
         self.model.showSources = bool(on)
+        self.model.invalidate()
         self.view.viewport().update()
 
     def _applyFilter(self):
@@ -299,37 +304,47 @@ class VoodooBoxWidget(*_BASES):
     def _handleSelection(self, force=False):
         nodes = mu.selectedNodes()
         hashes = [mu.handleHash(n) for n in nodes]
-        self.model.setMayaSelected(hashes)
+        changed = self.model.setMayaSelected(hashes)
         own = self._ownSelection is not None and set(hashes) == self._ownSelection
         self._ownSelection = None
         if self.config.get("autoUpdate") and (force or not own):
             current = [r.hash for r in self.model.rootItems()]
             if current != hashes:
                 self.model.setRoots(nodes)
-        self.view.viewport().update()
+        if changed:
+            self.view.viewport().update()
 
     def _onTreeSelectionChanged(self, *_):
-        self.view.viewport().update()
+        # Qt repaints the cells whose selection changed; no full repaint needed here
         if not self.config.get("syncSelection"):
             return
         nodes, hashes, plugPaths = [], set(), []
         for it in self.view.selectedItems():
             if it.isMore or not it.alive():
                 continue
-            obj = it.handle.object()
-            h = mu.handleHash(obj)
+            h = it.handle.hashCode()
             if h not in hashes:
                 hashes.add(h)
-                nodes.append(mu.nodePath(obj))
+                nodes.append(mu.nodePath(it.handle.object()))
             if it.isPlug:
                 plugPaths.append(it.path())
-        self._ownSelection = hashes
-        if nodes:
-            cmds.select(nodes, replace=True, noExpand=True)
-        else:
-            cmds.select(clear=True)
+        # cmds.select refreshes the Attribute Editor, Channel Box and Outliner: skip it
+        # when Maya already has exactly these nodes (e.g. more channels on the same node)
+        if hashes != self.model.mayaSelected or self._pendSelection:
+            self._ownSelection = hashes
+            if nodes:
+                cmds.select(nodes, replace=True, noExpand=True)
+            else:
+                cmds.select(clear=True)
         if plugPaths:
-            QtCore.QTimer.singleShot(0, lambda: _selectInChannelBox(plugPaths))
+            if self._channelBoxPaths is None:
+                QtCore.QTimer.singleShot(0, self._flushChannelBox)
+            self._channelBoxPaths = plugPaths  # only the latest selection is applied
+
+    def _flushChannelBox(self):
+        paths, self._channelBoxPaths = self._channelBoxPaths, None
+        if paths and not self._cleaned:
+            _selectInChannelBox(paths)
 
     # ------------------------------------------------------------ quick connect
 
@@ -384,6 +399,7 @@ class VoodooBoxWidget(*_BASES):
         om.MGlobal.displayInfo(
             "VoodooBox: %s.%s now defaults to %s.%s" % (owner.typeName, item.attrName, srcType, srcAttr)
         )
+        self.model.invalidate()
         self.view.viewport().update()
 
     def setDefaultVisible(self, items, visible):
@@ -420,7 +436,8 @@ class VoodooBoxWidget(*_BASES):
         add(om.MNodeMessage.addNameChangedCallback(om.MObject.kNullObj, self._cbRepaint))
 
     def _schedule(self):
-        if not self._cleaned and not self._timer.isActive():
+        if not self._scheduled and not self._cleaned:
+            self._scheduled = True
             self._timer.start()
 
     def _cbSelection(self, *_):
@@ -428,7 +445,11 @@ class VoodooBoxWidget(*_BASES):
         self._schedule()
 
     def _cbRepaint(self, *_):
-        self._schedule()
+        # Node dirty callbacks land here from inside Maya's evaluation, once per dirty
+        # plug on every watched node: keep this to two attribute reads
+        self._pendRepaint = True
+        if not self._scheduled:
+            self._schedule()
 
     def _cbPrune(self, *_):
         self._pendPrune = True
@@ -452,6 +473,7 @@ class VoodooBoxWidget(*_BASES):
                 self._pendResync.add(mu.handleHash(plug.node()))
             except RuntimeError:
                 pass
+        self._pendRepaint = True
         self._schedule()
 
     def _watchLater(self, *_):
@@ -480,10 +502,14 @@ class VoodooBoxWidget(*_BASES):
                 pass
 
     def _processPending(self):
+        self._scheduled = False
         if self._cleaned:
             return
-        prune, resync = self._pendPrune, self._pendResync
-        self._pendPrune, self._pendResync = False, set()
+        prune, resync, repaint = self._pendPrune, self._pendResync, self._pendRepaint
+        self._pendPrune, self._pendResync, self._pendRepaint = False, set(), False
+        repaint = repaint or prune or bool(resync)
+        if repaint:
+            self.model.invalidate()
         if prune or resync:
             paths = self.view.saveExpanded()
             if prune:
@@ -498,8 +524,9 @@ class VoodooBoxWidget(*_BASES):
         if self._pendWatch:
             self._pendWatch = False
             self._syncWatched()
-        self.view.viewport().update()
-        self.view.refreshEditor()
+        if repaint:
+            self.view.viewport().update()
+            self.view.refreshEditor()
 
     # ------------------------------------------------------------ teardown
 

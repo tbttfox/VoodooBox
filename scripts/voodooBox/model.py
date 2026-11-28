@@ -99,11 +99,14 @@ class BaseItem(object):
 
     def __init__(self, parent):
         self.parent = parent
+        self.depth = parent.depth + 1 if parent is not None else -1  # roots are 0
         self.children = []
         self.row = 0
         self._specs = None
         self._next = 0  # specs consumed so far
         self.blocked = False  # a MoreItem is waiting for the user
+        self._cells = None  # [generation, name cell, value cell, settable]; see VoodooModel.cell
+        self._bg = None  # (colour generation, name background, branch stripe colours)
 
     def key(self):
         return ("root",)
@@ -299,7 +302,12 @@ class VoodooModel(QtCore.QAbstractItemModel):
         self._niceNames = {}
         self._icons = {}
         self._colors = {}
+        self._brushes = {}
         self._drag = None
+        # Painting reads cached cells. Bump _gen whenever a value, name or state may have
+        # changed (widget._processPending does this for every scene callback).
+        self._gen = 0
+        self._colorGen = 0
 
     # ------------------------------------------------------------ helpers
 
@@ -319,19 +327,28 @@ class VoodooModel(QtCore.QAbstractItemModel):
             c = self._colors[name] = QtGui.QColor(*self.config.color(name))
         return c
 
+    def qbrush(self, name):
+        b = self._brushes.get(name)
+        if b is None:
+            b = self._brushes[name] = QtGui.QBrush(self.qcolor(name))
+        return b
+
     def depthColor(self, depth):
         return self.qcolor("nameColumnAlt" if depth % 2 else "nameColumn")
 
     def depth(self, item):
         """0 for roots."""
-        d = -1
-        while item is not None and item is not self.root:
-            d += 1
-            item = item.parent
-        return d
+        return item.depth
 
     def resetColors(self):
         self._colors = {}
+        self._brushes = {}
+        self._colorGen += 1
+        self.invalidate()
+
+    def invalidate(self):
+        """Forget every cached cell; the next paint reads values from Maya again."""
+        self._gen += 1
 
     def _register(self, item):
         if item.isNode:
@@ -422,6 +439,7 @@ class VoodooModel(QtCore.QAbstractItemModel):
         """Drop every realized child (keeping roots) so filters re-apply."""
         self.beginResetModel()
         self._niceNames = {}
+        self.invalidate()  # roots are kept, so their cached cells must go
         for r in self.root.children:
             for c in r.children:
                 self._unregisterTree(c)
@@ -437,10 +455,20 @@ class VoodooModel(QtCore.QAbstractItemModel):
         item = self.itemFromIndex(parent)
         if item is self.root:
             return bool(item.children)
+        return self.itemHasChildren(item)
+
+    def itemHasChildren(self, item):
         if item.isMore:
             return False
         if item.children:
             return True
+        if item._specs is None and item.isPlug and item.kind == "array" and not (item.ctx.text and not item.textAll):
+            # The view asks this for every visible row. Counting is much cheaper than
+            # listing every index of a big array (weights, inputTarget, ...).
+            try:
+                return item.plug.numElements() > 0
+            except RuntimeError:
+                return False
         return bool(item.specs(self))
 
     def canFetchMore(self, parent):
@@ -570,7 +598,12 @@ class VoodooModel(QtCore.QAbstractItemModel):
             del self.nodeItems[h]
 
     def setMayaSelected(self, hashes):
-        self.mayaSelected = set(hashes)
+        """Returns True if the set changed."""
+        hashes = set(hashes)
+        if hashes == self.mayaSelected:
+            return False
+        self.mayaSelected = hashes
+        return True
 
     # ------------------------------------------------------------ display
 
@@ -687,9 +720,25 @@ class VoodooModel(QtCore.QAbstractItemModel):
             self._icons[typeName] = icon
         return icon
 
+    def _backgrounds(self, item):
+        bg = item._bg
+        if bg is None or bg[0] != self._colorGen:
+            own = self._nameBackground(item)
+            p = item.parent
+            stripes = (self._backgrounds(p)[2] if p is not None and p is not self.root else ()) + (own,)
+            bg = item._bg = (self._colorGen, own, stripes)
+        return bg
+
     def nameBackground(self, item):
         """Depth colour, lightly tinted by item type (plain attributes stay untinted)."""
-        base = self.depthColor(self.depth(item))
+        return self._backgrounds(item)[1]
+
+    def branchColors(self, item):
+        """Name backgrounds from the root down to `item`, one per indentation step."""
+        return self._backgrounds(item)[2]
+
+    def _nameBackground(self, item):
+        base = self.depthColor(item.depth)
         if item.isNode:
             tint = self.qcolor("tintNode")
         elif item.isPlug and item.kind in ("array", "compound"):
@@ -730,6 +779,51 @@ class VoodooModel(QtCore.QAbstractItemModel):
                 return "<pre>%s</pre>" % html.escape("\n".join(lines))  # monospace keeps columns aligned
         return "\n".join(lines)
 
+    # ------------------------------------------------------------ paint cache
+
+    def _cellSlots(self, item):
+        c = item._cells
+        if c is None or c[0] != self._gen:
+            c = item._cells = [self._gen, None, None, None]
+        return c
+
+    def cell(self, item, col):
+        """(text, foreground QColor or None, bold, icon or None, alignRight, state) for painting.
+
+        Cached until invalidate(), so scrolling and selection repaints don't touch Maya.
+        """
+        c = self._cellSlots(item)
+        info = c[col + 1]
+        if info is None:
+            info = c[col + 1] = self._cellInfo(item, col)
+        return info
+
+    def cachedSettable(self, item):
+        c = self._cellSlots(item)
+        if c[3] is None:
+            c[3] = self.isSettable(item)
+        return c[3]
+
+    def _cellInfo(self, item, col):
+        if item.isMore:
+            return (item.text() if col == NAME_COL else "", self.qcolor("warningText"), False, None, False, None)
+        if not item.alive():
+            return ("<deleted>" if col == NAME_COL else "", None, False, None, False, None)
+        try:
+            if item.isNode:
+                bold = item.role in ("root", "shape")
+                if col == NAME_COL:
+                    icon = self.nodeIcon(item.typeName)
+                    return (mu.nodeName(item.handle.object()), None, bold, None if icon.isNull() else icon, False, None)
+                return (item.typeName, self.qcolor("dimText"), bold, None, False, None)
+            if col == NAME_COL:
+                fg = self.qcolor("dimText") if item.dim else None
+                return (self.plugName(item), fg, False, None, bool(self.config.get("rightAlignNames")), None)
+            fg = self.qcolor("dimText") if (item.dim or item.kind not in mu.SIMPLE_KINDS) else None
+            return (self.plugValueText(item), fg, False, None, False, self.plugStateOf(item))
+        except RuntimeError:
+            return ("", None, False, None, False, None)
+
     # ------------------------------------------------------------ Qt model API
 
     def index(self, row, column, parent=QtCore.QModelIndex()):
@@ -764,7 +858,7 @@ class VoodooModel(QtCore.QAbstractItemModel):
             return Qt.NoItemFlags
         f = Qt.ItemIsEnabled | Qt.ItemIsSelectable
         item = index.internalPointer()
-        if index.column() == VALUE_COL and item.isPlug and self.isSettable(item):
+        if index.column() == VALUE_COL and item.isPlug and self.cachedSettable(item):
             f |= Qt.ItemIsEditable
         return f
 
@@ -866,26 +960,35 @@ class VoodooModel(QtCore.QAbstractItemModel):
                 v, limits = int(v), (0, 1)
             else:
                 limits = mu.dragRange(it.plug, it.kind, v)
-            self._drag.append((it, it.path(), v, limits, steps))
+            # [path, start, (lo, hi), enum steps, rounds to int, bool, last value set]
+            self._drag.append([it.path(), v, limits, steps, it.kind in ("int", "bool", "enum"), it.kind == "bool", None])
         return len(self._drag)
 
     def updateDrag(self, delta):
-        for it, path, base, (lo, hi), steps in self._drag or []:
+        """Returns True if any channel changed."""
+        changed = False
+        for entry in self._drag or []:
+            path, base, (lo, hi), steps, rounds, isBool, last = entry
             v = base + delta
-            if lo is not None:
-                v = max(v, lo)
-            if hi is not None:
-                v = min(v, hi)
-            if it.kind in ("int", "bool", "enum"):
+            if lo is not None and v < lo:
+                v = lo
+            if hi is not None and v > hi:
+                v = hi
+            if rounds:
                 v = int(math.floor(v + 0.5))
-            if steps is not None:
-                v = steps[v]
-            elif it.kind == "bool":
-                v = bool(v)
+                if steps is not None:
+                    v = steps[v]
+                elif isBool:
+                    v = bool(v)
+            if v == last:
+                continue  # clamped, or an int/enum still between steps: skip the setAttr
+            entry[6] = v
+            changed = True
             try:
                 cmds.setAttr(path, v)
             except RuntimeError:
                 pass
+        return changed
 
     def endDrag(self):
         self._drag = None

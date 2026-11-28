@@ -192,6 +192,16 @@ def run():
     cmds.undo()
     check(abs(cmds.getAttr(base + ".tx") - 2.0) < 1e-6, "one undo reverts the whole drag")
 
+    # The paint cache follows scene changes through the callbacks
+    pump()
+    check(model.cell(tx, 1)[0] == "2.000", "painted value is cached: %r" % (model.cell(tx, 1)[0],))
+    cmds.setAttr(base + ".tx", 7)
+    pump()
+    check(model.cell(tx, 1)[0] == "7.000", "painted value updates after setAttr: %r" % (model.cell(tx, 1)[0],))
+    cmds.undo()
+    pump()
+    check(model.cell(tx, 1)[0] == "2.000", "painted value updates after undo: %r" % (model.cell(tx, 1)[0],))
+
     # Middle drag respects min/max and softMin/softMax
     limNode = cmds.createNode("network")  # not in the tree, so the model's state is untouched
     cmds.addAttr(limNode, ln="lim", at="double", min=-1, max=5, smn=0, smx=2)

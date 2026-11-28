@@ -11,6 +11,10 @@ from .qt import QtCore, QtGui, QtWidgets, Qt, eventGlobalPos, eventPos, shiboken
 
 QEvent = QtCore.QEvent
 _MOUSE_EVENTS = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease)
+_SELECTED = QtWidgets.QStyle.StateFlag.State_Selected
+_BRANCH_ITEM = QtWidgets.QStyle.StateFlag.State_Item | QtWidgets.QStyle.StateFlag.State_Children
+_BRANCH_SIBLING = QtWidgets.QStyle.StateFlag.State_Sibling
+_BRANCH_OPEN = QtWidgets.QStyle.StateFlag.State_Open
 
 
 class EditorForwarder(QtCore.QObject):
@@ -71,6 +75,15 @@ class VoodooView(QtWidgets.QTreeView):
             | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
         )
         self.setContextMenuPolicy(Qt.CustomContextMenu)
+
+        # Selection as ([items], {item: column bitmask}), rebuilt only when it changes.
+        # Connected first so every other selectionChanged slot sees the new selection.
+        self._selCache = None
+        self.selectionModel().selectionChanged.connect(self._dropSelection)
+        for sig in (model.modelReset, model.rowsRemoved, model.rowsInserted, model.layoutChanged):
+            sig.connect(self._dropSelection)
+        self._paintState = None  # per-paint constants for drawRow, set in paintEvent
+        self._branchOpt = None
         # Columns always fill the viewport: a panel resize goes to the name column,
         # a divider drag goes to the value column (see _syncColumns).
         self.header().setStretchLastSection(False)
@@ -96,21 +109,39 @@ class VoodooView(QtWidgets.QTreeView):
         self.dragFilter.dragReleased.connect(self._dragReleased)
         self._dragDelta = 0.0
         self._dragChunkOpen = False
-        self._viewportFilters = {}  # 3D viewport widget pointer -> ViewportDragFilter
+        self._viewportFilters = {}  # model panel name -> ViewportDragFilter
         self.applyDragSettings()
         self.selectionModel().selectionChanged.connect(self._onSelectionChanged)
 
     # ------------------------------------------------------------ items
 
+    def _dropSelection(self, *_):
+        self._selCache = None
+
+    def _selection(self):
+        if self._selCache is None:
+            items, masks = [], {}
+            for idx in self.selectionModel().selectedIndexes():
+                it = idx.internalPointer()
+                if it is None:
+                    continue
+                bit = 1 << idx.column()
+                m = masks.get(it)
+                if m is None:
+                    items.append(it)
+                    masks[it] = bit
+                else:
+                    masks[it] = m | bit
+            self._selCache = (items, masks)
+        return self._selCache
+
     def selectedItems(self, column=None):
         """Items with a selected cell (in `column` only, if given)."""
-        out, seen = [], set()
-        for idx in self.selectionModel().selectedIndexes():
-            it = idx.internalPointer()
-            if it is not None and id(it) not in seen and column in (None, idx.column()):
-                seen.add(id(it))
-                out.append(it)
-        return out
+        items, masks = self._selection()
+        if column is None:
+            return list(items)
+        bit = 1 << column
+        return [i for i in items if masks[i] & bit]
 
     def selectedPlugItems(self):
         return [i for i in self.selectedItems() if i.isPlug and i.alive()]
@@ -176,20 +207,82 @@ class VoodooView(QtWidgets.QTreeView):
             self._syncColumns()
         return result
 
-    def drawBranches(self, painter, rect, index):
+    # ------------------------------------------------------------ painting
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.FontChange:
+            self.itemDelegate().resetFonts()
+        super(VoodooView, self).changeEvent(event)
+
+    def paintEvent(self, event):
+        hdr = self.header()
+        cur = self.currentIndex()
+        self._paintState = (
+            hdr.sectionViewportPosition(NAME_COL),
+            hdr.sectionSize(NAME_COL),
+            hdr.sectionViewportPosition(VALUE_COL),
+            hdr.sectionSize(VALUE_COL),
+            self.indentation(),
+            (cur.internalPointer(), cur.column()) if cur.isValid() and self.hasFocus() else (None, -1),
+            self._selection()[1],
+            self.style(),
+        )
+        try:
+            super(VoodooView, self).paintEvent(event)
+        finally:
+            self._paintState = None
+
+    def drawRow(self, painter, option, index):
+        """Paint a row without QTreeView.drawRow.
+
+        Qt's version calls QItemSelectionModel.isSelected for every cell, which walks
+        every selection range and calls the Python parent() twice per range: with many
+        separately selected channels that made each repaint cost thousands of calls.
+        """
+        item = index.internalPointer()
+        ps = self._paintState
+        if item is None or ps is None:
+            return
+        x0, w0, x1, w1, ind, (curItem, curCol), masks, style = ps
+        model = self.model()
+        rect = option.rect
+        y, h = rect.y(), rect.height()
+        selMask = masks.get(item, 0)
+
         # Indentation belongs to the name column: each step takes the colour of the
         # ancestor at that depth, so nested levels read as stripes.
-        model = self.model()
-        chain = []  # root ... item
-        it = index.internalPointer()
-        while it is not None and it is not model.root:
-            chain.insert(0, it)
-            it = it.parent
-        painter.fillRect(rect, model.nameBackground(chain[-1]))
-        ind = self.indentation()
-        for d, anc in enumerate(chain[:-1]):
-            painter.fillRect(QtCore.QRect(rect.left() + d * ind, rect.top(), ind, rect.height()), model.nameBackground(anc))
-        super(VoodooView, self).drawBranches(painter, rect, index)
+        depth = item.depth
+        branchW = min(ind * (depth + 1), w0)
+        for d, color in enumerate(model.branchColors(item)):
+            sw = min(ind, branchW - d * ind)
+            if sw <= 0:
+                break
+            painter.fillRect(x0 + d * ind, y, sw, h, color)
+        if model.itemHasChildren(item) and branchW >= ind * (depth + 1):
+            bopt = self._branchOpt
+            if bopt is None:
+                bopt = self._branchOpt = QtWidgets.QStyleOptionViewItem(option)
+            bopt.palette = option.palette
+            bopt.rect = QtCore.QRect(x0 + depth * ind, y, ind, h)
+            bstate = (option.state & ~_SELECTED) | _BRANCH_ITEM
+            if item.parent is not None and item.row < len(item.parent.children) - 1:
+                bstate |= _BRANCH_SIBLING
+            if self.isExpanded(index):
+                bstate |= _BRANCH_OPEN
+            bopt.state = bstate
+            style.drawPrimitive(QtWidgets.QStyle.PrimitiveElement.PE_IndicatorBranch, bopt, painter, self)
+
+        delegate = self.itemDelegate()
+        Rect = QtCore.QRect
+        isCur = curItem is item
+        if item.isMore:  # spans both columns
+            delegate.paintCell(painter, option, Rect(x0 + branchW, y, w0 + w1 - branchW, h), item, NAME_COL, bool(selMask & 1), isCur)
+            return
+        if w0 > branchW:
+            delegate.paintCell(
+                painter, option, Rect(x0 + branchW, y, w0 - branchW, h), item, NAME_COL, bool(selMask & 1), isCur and curCol == NAME_COL
+            )
+        delegate.paintCell(painter, option, Rect(x1, y, w1, h), item, VALUE_COL, bool(selMask & 2), isCur and curCol == VALUE_COL)
 
     def mousePressEvent(self, event):
         pos = eventPos(event)
@@ -327,6 +420,7 @@ class VoodooView(QtWidgets.QTreeView):
         errors = model.setPlugValues(items, text)
         for e in errors:
             cmds.warning("VoodooBox: " + e)
+        model.invalidate()
         self.viewport().update()
         QtCore.QTimer.singleShot(0, self._autoEdit)  # keep the shared editor up after Enter
 
@@ -401,9 +495,10 @@ class VoodooView(QtWidgets.QTreeView):
         if not self._dragChunkOpen:
             return
         self._dragDelta += ticks * multiplier * float(self.config.get("dragStep") or 0.1)
-        self.model().updateDrag(self._dragDelta)
-        self.viewport().update()
-        self.refreshEditor()
+        if self.model().updateDrag(self._dragDelta):
+            self.model().invalidate()
+            self.viewport().update()
+            self.refreshEditor()
 
     def _dragReleased(self):
         self.closeDrag()
@@ -437,14 +532,17 @@ class VoodooView(QtWidgets.QTreeView):
         shortcut: panels made after the last channel selection aren't hooked until the
         selection changes again; hook on panel creation if that turns out to matter.
         """
-        self._liveViewportFilters()
+        live = self._viewportFilters
         sensitivity = self.dragFilter.dragSensitivity
         for panel in cmds.getPanel(type="modelPanel") or []:
+            f = live.get(panel)
+            if f is not None and shiboken.isValid(f):
+                continue  # already hooked: skip the M3dView lookup, this runs on every selection change
             try:
                 ptr = int(omui.M3dView.getM3dViewFromModelPanel(panel).widget())
             except (RuntimeError, TypeError):
                 continue
-            if not ptr or ptr in self._viewportFilters:
+            if not ptr:
                 continue
             widget = shiboken.wrapInstance(ptr, QtWidgets.QWidget)
             f = ViewportDragFilter(widget, self._canViewportDrag)
@@ -453,7 +551,7 @@ class VoodooView(QtWidgets.QTreeView):
             f.dragTick.connect(self._dragTick)
             f.dragReleased.connect(self._dragReleased)
             widget.installEventFilter(f)
-            self._viewportFilters[ptr] = f
+            live[panel] = f
 
     def unhookViewports(self):
         for f in self._liveViewportFilters():

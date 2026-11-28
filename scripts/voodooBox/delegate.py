@@ -1,11 +1,20 @@
 """Painting and editors for VoodooBox rows."""
 
 from . import mayaUtils as mu
-from .model import VALUE_COL, MayaSelectedRole, StateRole
+from .model import VALUE_COL
 from .qt import QtCore, QtGui, QtWidgets, Qt
 
 QStyle = QtWidgets.QStyle
 VALUE_INDENT = 6  # px the value text sits right of the column edge
+
+# Looked up once: enum attribute access is slow in PySide6, and paint runs per cell
+_SELECTED = QStyle.StateFlag.State_Selected
+_HAS_FOCUS = QStyle.StateFlag.State_HasFocus
+_CLEAR_SEL_FOCUS = ~(_SELECTED | _HAS_FOCUS)
+_HAS_DISPLAY = QtWidgets.QStyleOptionViewItem.ViewItemFeature.HasDisplay
+_HAS_DECORATION = QtWidgets.QStyleOptionViewItem.ViewItemFeature.HasDecoration
+_ALIGN_RIGHT = Qt.AlignRight | Qt.AlignVCenter
+_TEXT_ROLE = QtGui.QPalette.ColorRole.Text
 
 
 class VoodooDelegate(QtWidgets.QStyledItemDelegate):
@@ -22,46 +31,77 @@ class VoodooDelegate(QtWidgets.QStyledItemDelegate):
         self.view = view
         self.autoOpen = False  # the view is opening the shared editor itself: no combo popup
         self.openEditor = self.openIndex = None
+        self._bold = None  # (font, metrics), made from the view font on first use
 
     def model(self):
         return self.view.model()
 
+    def resetFonts(self):
+        self._bold = None
+
     def paint(self, painter, option, index):
-        opt = QtWidgets.QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
+        item = index.internalPointer()
+        if item is None:
+            return
+        sel = bool(option.state & _SELECTED)
+        focus = bool(option.state & _HAS_FOCUS)
+        self.paintCell(painter, option, QtCore.QRect(option.rect), item, index.column(), sel, focus)
+
+    def paintCell(self, painter, option, cell, item, col, treeSel, focus):
+        """Paint one cell. The view's drawRow calls this directly with its own selection
+        lookup, so painting never goes through QItemSelectionModel.isSelected."""
         model = self.model()
-        cell = QtCore.QRect(opt.rect)
+        text, fg, bold, icon, alignRight, state = model.cell(item, col)
+        mayaSel = item.isNode and item.hash in model.mayaSelected
 
-        treeSel = bool(opt.state & QStyle.StateFlag.State_Selected)
-        mayaSel = bool(index.data(MayaSelectedRole))
-        state = index.data(StateRole) if index.column() == VALUE_COL else None
-
-        bg = fg = None
         if state:
-            bg = model.qcolor(state)
+            bgName = state
             fg = model.qcolor("lockedText" if state == "locked" else "stateText")
         elif treeSel and mayaSel:
-            bg = model.qcolor("selectedBoth")
+            bgName = "selectedBoth"
         elif treeSel:
-            bg = model.qcolor("selectedTree")
+            bgName = "selectedTree"
         elif mayaSel:
-            bg = model.qcolor("selectedMaya")
-        elif index.column() != VALUE_COL:
-            bg = model.nameBackground(index.internalPointer())
+            bgName = "selectedMaya"
+        else:
+            bgName = None
 
-        opt.state &= ~QStyle.StateFlag.State_Selected
-        if bg is not None:
-            opt.backgroundBrush = QtGui.QBrush(bg)
-        if index.column() == VALUE_COL:
-            # Fill the whole cell, then shift only the text right.
-            if bg is not None:
-                painter.fillRect(cell, bg)
-            opt.rect.adjust(VALUE_INDENT, 0, 0, 0)
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        opt.rect = cell
+        state_ = option.state & _CLEAR_SEL_FOCUS
+        opt.state = state_ | _HAS_FOCUS if focus else state_
+        opt.features = _HAS_DISPLAY | _HAS_DECORATION if icon is not None else _HAS_DISPLAY
+        opt.text = text
+        if icon is not None:
+            opt.icon = icon
+        if bold:
+            if self._bold is None:
+                f = QtGui.QFont(self.view.font())
+                f.setBold(True)
+                self._bold = (f, QtGui.QFontMetrics(f))
+            opt.font, opt.fontMetrics = self._bold
+        if alignRight:
+            opt.displayAlignment = _ALIGN_RIGHT
         if fg is not None:
-            opt.palette.setColor(QtGui.QPalette.ColorRole.Text, fg)
+            opt.palette.setColor(_TEXT_ROLE, fg)
 
-        style = opt.widget.style() if opt.widget is not None else QtWidgets.QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        if bgName is not None:
+            brush = model.qbrush(bgName)
+        elif col != VALUE_COL:
+            brush = QtGui.QBrush(model.nameBackground(item))
+        else:
+            brush = None
+        if brush is not None:
+            if col == VALUE_COL:
+                painter.fillRect(cell, brush)  # fill the whole cell, then shift only the text right
+            else:
+                opt.backgroundBrush = brush
+        if col == VALUE_COL:
+            opt.rect = cell.adjusted(VALUE_INDENT, 0, 0, 0)
+
+        widget = option.widget
+        style = widget.style() if widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
 
         if state and (treeSel or mayaSel):
             name = "selectedBoth" if (treeSel and mayaSel) else ("selectedTree" if treeSel else "selectedMaya")
