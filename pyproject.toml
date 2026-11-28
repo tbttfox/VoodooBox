@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voodooBox"
+dynamic = ["version"]
+description = "A lazily evaluated, Channel Box style node and deformer inspector for Maya."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Tyler Fox", email = 'tbttfox@gmail.com' }]
+requires-python = ">=3.11"
+# Runs inside Maya, which provides maya.cmds and PySide2/PySide6.
+dependencies = []
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+
+[tool.setuptools]
+package-dir = { "" = "scripts" }
+
+[tool.setuptools.packages.find]
+where = ["scripts"]
+
+[tool.setuptools.package-data]
+voodooBox = ["data/*.json"]
+
+[tool.setuptools.dynamic]
+version = { attr = "voodooBox.__version__" }
