@@ -5,13 +5,13 @@ its children, then creates real child items in batches from fetchMore(). When a
 batch hits the count or time limit, a MoreItem row is appended so the user
 decides whether to keep going.
 
-Tree shape:
+Tree shape (a node's attributes come before its child nodes):
     NodeItem (root, any node)
+      PlugItem                    top-level attributes that pass the visibility filter
+        PlugItem                  compound children / existing array elements
       NodeItem (shape)            transforms list their non-intermediate shapes
         NodeItem (deformer)       shapes list their deformer chain
           NodeItem (input)        nodes connected into inputChildren.json attributes
-      PlugItem                    top-level attributes that pass the visibility filter
-        PlugItem                  compound children / existing array elements
 """
 
 import html
@@ -103,8 +103,8 @@ class BaseItem(object):
         self.children = []
         self.row = 0
         self._specs = None
-        self._next = 0  # specs consumed so far
-        self.blocked = False  # a MoreItem is waiting for the user
+        self._tailStart = 0  # specs from here on are child nodes (see setSpecs)
+        self.resetFetch()
         self._cells = None  # [generation, name cell, value cell, settable]; see VoodooModel.cell
         self._bg = None  # (colour generation, name background, branch stripe colours)
 
@@ -122,8 +122,20 @@ class BaseItem(object):
 
     def specs(self, model):
         if self._specs is None:
-            self._specs = self.buildSpecs(model)
+            self.setSpecs(self.buildSpecs(model))
         return self._specs
+
+    def setSpecs(self, specs):
+        """Specs are attributes then child nodes. Batch limits only apply to the attributes;
+        the child nodes (the "tail") are always realized, below a load-more row if there is one."""
+        self._specs = specs
+        self._tailStart = next((i for i, s in enumerate(specs) if s[0] == "n"), len(specs))
+
+    def resetFetch(self):
+        self._next = 0  # specs consumed so far
+        self._bodyRows = 0  # realized children from the attribute specs (rows before any MoreItem)
+        self._tailDone = False  # child-node specs realized
+        self.blocked = False  # a MoreItem is waiting for the user
 
     def nodeAncestors(self):
         out = set()
@@ -173,13 +185,6 @@ class NodeItem(BaseItem):
             return []
         obj = self.handle.object()
         specs = []
-        skip = self.nodeAncestors()
-        for child, role, via in self._childNodes(model):
-            h = om.MObjectHandle(child)
-            if h.hashCode() in skip:
-                continue
-            specs.append(("n", (h.hashCode(), role), h, role, via))
-
         self.ctx = ctx = AttrContext(model, obj, self.typeName)
         fn = om.MFnDependencyNode(obj)
         showAll = model.showAll
@@ -191,6 +196,14 @@ class NodeItem(BaseItem):
             show, visAll, textAll, dim = ctx.classify(fa.name, False, False, showAll)
             if show:
                 specs.append(("a", fa.name, attr, visAll, textAll, dim))
+
+        # A node's own attributes come first, then the nodes under it (shapes, deformers, inputs)
+        skip = self.nodeAncestors()
+        for child, role, via in self._childNodes(model):
+            h = om.MObjectHandle(child)
+            if h.hashCode() in skip:
+                continue
+            specs.append(("n", (h.hashCode(), role), h, role, via))
         return specs
 
     def makeChild(self, model, spec):
@@ -373,15 +386,16 @@ class VoodooModel(QtCore.QAbstractItemModel):
         """{hash: MObjectHandle} for every node with a realized item."""
         return {h: items[0].handle for h, items in self.nodeItems.items() if items and items[0].alive()}
 
-    def _insertChildren(self, parent, items):
+    def _insertChildren(self, parent, items, pos=None):
         if not items:
             return
-        first = len(parent.children)
+        first = len(parent.children) if pos is None else pos
         self.beginInsertRows(self.indexFor(parent), first, first + len(items) - 1)
-        for n, it in enumerate(items):
-            it.row = first + n
+        for it in items:
             it.parent = parent
-        parent.children.extend(items)
+        parent.children[first:first] = items
+        for n in range(first, len(parent.children)):
+            parent.children[n].row = n
         self.endInsertRows()
         for it in items:
             self._register(it)
@@ -397,8 +411,8 @@ class VoodooModel(QtCore.QAbstractItemModel):
             self._unregisterTree(it)
 
     def _removeMore(self, item):
-        if item.children and item.children[-1].isMore:
-            n = len(item.children) - 1
+        n = item._bodyRows  # the MoreItem sits between the attributes and the child nodes
+        if n < len(item.children) and item.children[n].isMore:
             self._removeChildren(item, n, n)
 
     # ------------------------------------------------------------ roots
@@ -445,8 +459,7 @@ class VoodooModel(QtCore.QAbstractItemModel):
                 self._unregisterTree(c)
             r.children = []
             r._specs = None
-            r._next = 0
-            r.blocked = False
+            r.resetFetch()
         self.endResetModel()
 
     # ------------------------------------------------------------ lazy loading
@@ -493,11 +506,13 @@ class VoodooModel(QtCore.QAbstractItemModel):
         item.blocked = True
         try:
             self._removeMore(item)
+            # Attributes, within the batch limits
+            end = item._tailStart
             t0 = time.perf_counter()
             new = []
             i = start
             timedOut = False
-            while i < len(specs):
+            while i < end:
                 if limit and len(new) >= limit:
                     break
                 child = item.makeChild(self, specs[i])
@@ -505,12 +520,18 @@ class VoodooModel(QtCore.QAbstractItemModel):
                 if child is not None:
                     new.append(child)
                 if timeout and (i - start) % 16 == 0 and time.perf_counter() - t0 > timeout:
-                    timedOut = i < len(specs)
+                    timedOut = i < end
                     break
-            item._next = i
-            self._insertChildren(item, new)
-            if i < len(specs):
-                self._insertChildren(item, [MoreItem(item, i, len(specs), timedOut)])
+            self._insertChildren(item, new, item._bodyRows)
+            item._bodyRows += len(new)
+            if i < end:
+                self._insertChildren(item, [MoreItem(item, i, end, timedOut)], item._bodyRows)
+            # Child nodes, all of them, the first time only. They stay below the attributes.
+            if not item._tailDone:
+                item._tailDone = True
+                tail = [c for c in (item.makeChild(self, s) for s in specs[end:]) if c is not None]
+                self._insertChildren(item, tail)
+            item._next = i if i < end else len(specs)
         finally:
             item.blocked = item._next < len(specs)
 
@@ -541,12 +562,11 @@ class VoodooModel(QtCore.QAbstractItemModel):
         new = item.buildSpecs(self)
         if [item.specKey(s) for s in new] == [item.specKey(s) for s in item._specs]:
             return False
-        wasFetched = item._next > 0
+        wasFetched = item._next > 0 or item._tailDone
         if item.children:
             self._removeChildren(item, 0, len(item.children) - 1)
-        item._specs = new
-        item._next = 0
-        item.blocked = False
+        item.setSpecs(new)
+        item.resetFetch()
         idx = self.indexFor(item)
         if wasFetched:
             self.fetchMore(idx)

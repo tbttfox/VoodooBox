@@ -71,7 +71,10 @@ def close():
         w.cleanup()
     if cmds.workspaceControl(WORKSPACE_CONTROL, query=True, exists=True):
         cmds.workspaceControl(WORKSPACE_CONTROL, edit=True, close=True)
-        cmds.deleteUI(WORKSPACE_CONTROL, control=True)
+        try:
+            cmds.deleteUI(WORKSPACE_CONTROL, control=True)
+        except RuntimeError:
+            pass
     elif w is not None:
         w.close()
     _instance = None

@@ -71,6 +71,12 @@ def names(model, item):
     return out
 
 
+def nodeNames(model, item):
+    """Names of the node children only, in order."""
+    names(model, item)
+    return [mu.nodeName(c.handle.object()) for c in item.children if c.isNode]
+
+
 def child(model, item, name):
     names(model, item)
     for c in item.children:
@@ -116,7 +122,9 @@ def run():
     check([mu.nodeName(r.handle.object()) for r in roots] == ["pSphere1"], "load selection gives one root")
     root = roots[0]
     top = names(model, root)
-    check(top[0] == "pSphereShape1", "transform lists its shape first: %s" % top[:3])
+    check(top[-1] == "pSphereShape1", "transform lists its shape after its attributes: %s" % top[-3:])
+    kinds = [c.isNode for c in root.children]
+    check(kinds == sorted(kinds), "attributes come before child nodes")
     for a in ("translate", "rotate", "scale", "visibility"):
         check(a in top, "transform shows %s by default" % a)
     check("worldMatrix" not in top, "transform hides worldMatrix by default")
@@ -125,8 +133,8 @@ def run():
     check("translateX" in vis.get("transform", []), "visibility defaults saved to json: %s" % vis.get("transform"))
 
     shape = child(model, root, "pSphereShape1")
-    sn = names(model, shape)
-    check(sn[:2] == ["blendShape1", "cluster1"], "deformers under the mesh, first deformer on top: %s" % sn[:3])
+    sn = nodeNames(model, shape)
+    check(sn[:2] ==["blendShape1", "cluster1"], "deformers under the mesh, first deformer on top: %s" % sn[:3])
 
     bsItem = child(model, shape, "blendShape1")
     bsn = names(model, bsItem)
@@ -147,13 +155,13 @@ def run():
     check(value(model, geo) == "pSphereShape2", "default connection shows only the source node: %r" % value(model, geo))
 
     clItem = child(model, shape, "cluster1")
-    cln = names(model, clItem)
-    check(cln[0] == "blendFalloff1", "falloff connected to cluster.weightFunction is its child: %s" % cln[:3])
+    cln = nodeNames(model, clItem)
+    check(cln[0] =="blendFalloff1", "falloff connected to cluster.weightFunction is its child: %s" % cln[:3])
     mat = child(model, clItem, "matrix")
     check(value(model, mat) == "cluster1Handle", "cluster.matrix shows the handle name: %r" % value(model, mat))
 
     bfItem = child(model, clItem, "blendFalloff1")
-    check(names(model, bfItem)[:2] == ["primitiveFalloff1", "primitiveFalloff2"], "blendFalloff inputs are its children")
+    check(nodeNames(model, bfItem)[:2] ==["primitiveFalloff1", "primitiveFalloff2"], "blendFalloff inputs are its children")
     pf1 = child(model, bfItem, "primitiveFalloff1")
     check("translate" in names(model, pf1), "falloff children expand to their own channels")
 
@@ -232,8 +240,8 @@ def run():
     )
     pump()
     check(
-        names(model, bfItem)[:3] == ["primitiveFalloff1", "primitiveFalloff2", "primitiveFalloff3"],
-        "new input shows up as a child after the connection callback: %s" % names(model, bfItem)[:4],
+        nodeNames(model, bfItem)[:3] == ["primitiveFalloff1", "primitiveFalloff2", "primitiveFalloff3"],
+        "new input shows up as a child after the connection callback: %s" % nodeNames(model, bfItem)[:4],
     )
 
     # Quick connect a mesh: transform selected, rule wants the mesh shape
@@ -278,7 +286,23 @@ def run():
     # Lazy loading with a warning row
     model.config.settings["fetchBatch"] = 50
     w.allAction.setChecked(True)
-    clItem = child(model, child(model, model.rootItems()[0], "pSphereShape1"), "cluster1")
+
+    def kinds(item):
+        names(model, item)
+        return ["more" if c.isMore else ("node" if c.isNode else "attr") for c in item.children]
+
+    rootKinds = kinds(model.rootItems()[0])
+    check(
+        rootKinds[-2:] == ["more", "node"] and rootKinds.count("node") == 1,
+        "batch limit leaves child nodes loaded below the load-more row: %s" % rootKinds[-3:],
+    )
+    r0 = model.rootItems()[0]
+    model.loadMore(r0.children[rootKinds.index("more")], everything=True)
+    rootKinds = kinds(r0)
+    check("more" not in rootKinds and rootKinds == sorted(rootKinds), "loaded attributes go above the child nodes")
+    check(all(c.row == n for n, c in enumerate(r0.children)), "rows stay numbered after a middle insert")
+
+    clItem =child(model, child(model, model.rootItems()[0], "pSphereShape1"), "cluster1")
     wl = child(model, clItem, "weightList")
     wl0 = child(model, wl, "[0]")
     weights = child(model, wl0, "weights")
